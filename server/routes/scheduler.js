@@ -177,8 +177,44 @@ async function runSchedulerOnce(platformVersion = 0, testRoomId = null) {
   const _pendingNotifyRows = []; // เขียนกลับเป็น batch เดียวตอนจบฟังก์ชัน
   const wasNotifiedToday = (key) => _notifiedTodaySet.has(key);
   const markNotifiedToday = (key) => {
+    // ถ้า key นี้ถูก claimKeys() จดลง NotifyLog ไปแล้วก่อนส่ง (ดูด้านล่าง)
+    // ก็ไม่ต้องจดซ้ำตอนท้ายรอบอีก (กันแถวซ้ำใน log)
+    if (_notifiedTodaySet.has(key)) return;
     _notifiedTodaySet.add(key); // กันแจ้งซ้ำภายในรอบเดียวกันด้วย ไม่ใช่แค่ข้ามรอบ
     _pendingNotifyRows.push({ id: 'NL' + Date.now() + Math.random().toString(36).slice(2, 6), key, date: _todayForNotifyLog });
+  };
+  // "ทำไมข้อความส่งถี่เกิน" (2026-12-08) — บั๊กจริงจากข้อมูลจริง: วันนี้
+  // ห้อง 5/14/15 ได้ข้อความ "ตัดไฟ" ซ้ำ 2 รอบ (11:12 และ 11:32) แต่ NotifyLog
+  // มีบันทึกกันซ้ำแค่ชุดเดียว (6 แถว) — แปลว่ารอบแรกส่งข้อความไปแล้วแต่การ
+  // จด "ส่งแล้ว" ตอนท้ายรอบ (_pendingNotifyRows → appendRows ด้านล่างสุดของ
+  // ฟังก์ชัน) ไม่สำเร็จเงียบๆ (catch แล้วแค่ console.error) รอบถัดไปจึงไม่เห็น
+  // ว่าเคยส่ง แล้วส่งซ้ำ — ลำดับเดิม "ส่งก่อน จดทีเดียวตอนท้ายรอบ" เปราะบาง
+  // ต่อทุกอย่างที่ทำให้ท้ายรอบไปไม่ถึง/เขียนไม่สำเร็จ (โควต้า Sheets, ฟังก์ชัน
+  // ทำงานนานเพราะ section หลังๆ ช้า, process ถูกปิดกลางทาง ฯลฯ)
+  //
+  // แก้เป็น "จดก่อนส่ง" (claim-before-send, ความหมาย at-most-once): section
+  // ที่จะส่งข้อความเรียก claimKeys() ด้วยรายการ key ที่ตั้งใจจะส่งทั้งหมด
+  // ครั้งเดียว (1 appendRows ต่อ section ไม่ใช่ต่อ key — appendRows แต่ละครั้ง
+  // เสียโควต้าอ่าน header 1 ครั้งด้วย จึงไม่จดทีละ key) แล้วส่งเฉพาะ key ที่
+  // จดสำเร็จเท่านั้น — ถ้าจดไม่สำเร็จ (ลองซ้ำ 3 ครั้ง) จะ "ไม่ส่ง" รอบนี้เลย
+  // ปล่อยให้รอบถัดไป (อีก ~20 นาที) ลองใหม่ — ยอมพลาดการแจ้งช้าไปรอบหนึ่ง
+  // ดีกว่าส่งซ้ำรัวๆ ใส่ผู้เช่าจริง
+  const claimKeys = async (keys) => {
+    const fresh = [...new Set(keys)].filter((k) => !_notifiedTodaySet.has(k));
+    if (!fresh.length) return new Set();
+    const rows = fresh.map((k) => ({ id: 'NL' + Date.now() + Math.random().toString(36).slice(2, 6), key: k, date: _todayForNotifyLog }));
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await appendRows('NotifyLog', rows);
+        fresh.forEach((k) => _notifiedTodaySet.add(k));
+        return new Set(fresh);
+      } catch (err) {
+        console.error(`[scheduler] claimKeys NotifyLog write failed (attempt ${attempt + 1}/3) for ${sheetId}:`, err.message);
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+      }
+    }
+    console.error(`[scheduler] claimKeys gave up for ${sheetId} — skipping ${fresh.length} notification(s) this run (will retry next run) rather than risk duplicates`);
+    return new Set();
   };
 
   // "การยืนยันสถานะขอใช้ไฟชั่วคราวต้องถามเจ้าของว่า...ถ้าคุณไม่ยืนยัน
@@ -380,15 +416,26 @@ async function runSchedulerOnce(platformVersion = 0, testRoomId = null) {
         // (2026-07-26) — ต้องใช้ creds.line เพื่อ push ปุ่ม postback ให้
         // เจ้าของ (คนละ path จาก notifyAdmin ซึ่งส่งได้แค่ข้อความล้วน)
         const cutoffCreds = sharedCreds;
+        const cutoffKindFor = () => (dailyCutoffMode
+          ? (todayDom >= cancelWarningDay ? 'cancelWarning' : todayDom >= finalDay ? 'final' : 'reminder')
+          : (todayDom === cancelWarningDay ? 'cancelWarning' : todayDom === finalDay ? 'final' : 'reminder'));
+        // จดทุก key ที่ตั้งใจจะส่งในรอบนี้ลง NotifyLog "ก่อน" ส่งจริง (ดู
+        // claimKeys ด้านบน — บั๊กส่งซ้ำ 2026-12-08) ส่งเฉพาะ key ที่จดสำเร็จ
+        const cutoffClaimKeys = [];
+        for (const inv of unpaid) {
+          const k = `${sheetId}:${cutoffKindFor()}:${inv.room}:${inv.id}`;
+          cutoffClaimKeys.push(k);
+          const r = rooms.find((x) => x.id === inv.room);
+          if (r && r.lineUserId) cutoffClaimKeys.push(`tenant:${k}`); // ผู้เช่าที่ยังไม่ผูก LINE ไม่ต้อง claim (เผื่อผูกทีหลังวันเดียวกัน)
+        }
+        const claimedCutoff = await claimKeys(cutoffClaimKeys);
         for (const inv of unpaid) {
           const total = inv.rent + inv.water + inv.elec + (inv.trash || 0) + (inv.internet || 0);
           const remaining = inv.remainingDue != null ? inv.remainingDue : Math.max(0, total - (inv.amountPaid || 0));
-          const kind = dailyCutoffMode
-            ? (todayDom >= cancelWarningDay ? 'cancelWarning' : todayDom >= finalDay ? 'final' : 'reminder')
-            : (todayDom === cancelWarningDay ? 'cancelWarning' : todayDom === finalDay ? 'final' : 'reminder');
+          const kind = cutoffKindFor();
           const key = `${sheetId}:${kind}:${inv.room}:${inv.id}`;
           const room = rooms.find((r) => r.id === inv.room);
-          if (!wasNotifiedToday(key)) {
+          if (claimedCutoff.has(key)) {
             // "มันจะมีแจ้งทั้ง popup ให้ยืนยันการปิดไฟ กับข้อความว่าค้าง
             // ชำระ ซึ่งผมมองว่าซ้ำซ้อน อยากให้ส่งแต่ popup ยืนยันการตัดไฟ
             // ครับ" (2026-09-04) — ย้าย adminLineId/willSendCutoffButton
@@ -445,7 +492,7 @@ async function runSchedulerOnce(platformVersion = 0, testRoomId = null) {
             cutoffNotified++;
           }
           const tenantKey = `tenant:${key}`;
-          if (!wasNotifiedToday(tenantKey)) {
+          if (claimedCutoff.has(tenantKey)) {
             if (room && room.lineUserId) {
               // "ส่วนนี้เพิ่ม ข้อ 1 2 3 ให้ด้วยครับ" (2026-07-26) — ข้อความ
               // ทั้ง 3 ระดับตอนนี้แก้ไขเองได้จาก Settings แล้ว (เดิมตายตัว
@@ -498,6 +545,10 @@ async function runSchedulerOnce(platformVersion = 0, testRoomId = null) {
       });
       postCutoffChecked = unpaidWithCutoff.length;
       const postCutoffCreds = sharedCreds;
+      // จด key ก่อนส่ง (ดู claimKeys ด้านบน — บั๊กส่งซ้ำ 2026-12-08)
+      const claimedPostCutoff = await claimKeys(unpaidWithCutoff
+        .filter((inv) => { const r = rooms.find((x) => x.id === inv.room); return r && r.lineUserId; })
+        .map((inv) => `${sheetId}:postCutoff:${inv.room}:${inv.id}`));
       for (const inv of unpaidWithCutoff) {
         const room = rooms.find((r) => r.id === inv.room);
         if (!room || !room.lineUserId) continue;
@@ -505,7 +556,7 @@ async function runSchedulerOnce(platformVersion = 0, testRoomId = null) {
         const remaining = inv.remainingDue != null ? inv.remainingDue : Math.max(0, total - (inv.amountPaid || 0));
         const elecCurrentlyOff = !room.elecRestoredAt || room.elecRestoredAt < room.elecCutoffAt;
         const key = `${sheetId}:postCutoff:${room.id}:${inv.id}`;
-        if (wasNotifiedToday(key)) continue;
+        if (!claimedPostCutoff.has(key)) continue;
         const msg = elecCurrentlyOff
           ? `🔌 ไฟห้องของท่านถูกงดจ่ายชั่วคราวเนื่องจากค้างชำระ ${remaining.toLocaleString()} บาท ครับ — กรุณาชำระยอดเต็มจำนวนแล้วแจ้งเจ้าของเพื่อเปิดไฟให้ครับ (ระบบรับได้เฉพาะยอดเต็มจำนวนเท่านั้นระหว่างสถานะนี้)`
           : `⚡ ท่านได้รับการเปิดไฟให้ใช้ชั่วคราวแล้ว แต่ยังค้างชำระ ${remaining.toLocaleString()} บาท ครับ — กรุณาชำระยอดเต็มจำนวนโดยเร็ว มิฉะนั้นอาจถูกงดจ่ายไฟอีกครั้ง (ระบบรับได้เฉพาะยอดเต็มจำนวนเท่านั้นระหว่างสถานะนี้)`;
@@ -558,11 +609,18 @@ async function runSchedulerOnce(platformVersion = 0, testRoomId = null) {
       dueReminderChecked = unpaid.length;
       const rooms = roomsAll;
       const dueReminderCreds = sharedCreds;
+      const inWindow = (inv) => {
+        const d = Math.round((new Date(inv.due + 'T00:00:00Z') - new Date(todayStr2 + 'T00:00:00Z')) / 86400000);
+        return d >= 1 && d <= reminderDays; // N วันก่อนครบกำหนด (ไม่รวมวันครบกำหนดเอง)
+      };
+      // จด key ก่อนส่ง (ดู claimKeys ด้านบน — บั๊กส่งซ้ำ 2026-12-08)
+      const claimedDue = await claimKeys(unpaid
+        .filter((inv) => { const r = rooms.find((x) => x.id === inv.room); return inWindow(inv) && r && r.lineUserId; })
+        .map((inv) => `${sheetId}:dueReminder:${inv.room}:${inv.id}`));
       for (const inv of unpaid) {
-        const daysUntilDue = Math.round((new Date(inv.due + 'T00:00:00Z') - new Date(todayStr2 + 'T00:00:00Z')) / 86400000);
-        if (daysUntilDue < 1 || daysUntilDue > reminderDays) continue; // นอกช่วง N วันก่อนครบกำหนด (ไม่รวมวันครบกำหนดเอง)
+        if (!inWindow(inv)) continue; // นอกช่วง N วันก่อนครบกำหนด
         const key = `${sheetId}:dueReminder:${inv.room}:${inv.id}`;
-        if (wasNotifiedToday(key)) continue; // วันนี้แจ้งไปแล้ว
+        if (!claimedDue.has(key)) continue; // วันนี้แจ้งไปแล้ว (หรือจดบันทึกไม่สำเร็จ — ไม่เสี่ยงส่งซ้ำ)
         const room = rooms.find((r) => r.id === inv.room);
         if (room && room.lineUserId) {
           pushMessage(room.lineUserId, msg, undefined, dueReminderCreds.line, 'แจ้งเตือนใกล้ครบกำหนด').catch((err) => console.error('[scheduler] due reminder push failed', err.message));
@@ -598,16 +656,25 @@ async function runSchedulerOnce(platformVersion = 0, testRoomId = null) {
       const occupied = rooms.filter((r) => r.tenant);
       leaseExpiringChecked = occupied.length;
       const leaseExpiringCreds = sharedCreds;
+      const leaseChecksFor = (room) => [
+        { field: 'tenantIdExpiry', value: room.tenantIdExpiry, kind: 'idCard', label: 'บัตรประชาชนผู้เช่า', tenantLabel: 'บัตรประชาชนของคุณ' },
+        { field: 'contractEnd', value: room.contractEnd, kind: 'contract', label: 'สัญญาเช่า', tenantLabel: 'สัญญาเช่าของคุณ' },
+      ];
+      // จด key ก่อนส่ง (ดู claimKeys ด้านบน — บั๊กส่งซ้ำ 2026-12-08)
+      const leaseClaimKeys = [];
       for (const room of occupied) {
-        const checks = [
-          { field: 'tenantIdExpiry', value: room.tenantIdExpiry, kind: 'idCard', label: 'บัตรประชาชนผู้เช่า', tenantLabel: 'บัตรประชาชนของคุณ' },
-          { field: 'contractEnd', value: room.contractEnd, kind: 'contract', label: 'สัญญาเช่า', tenantLabel: 'สัญญาเช่าของคุณ' },
-        ];
+        for (const c of leaseChecksFor(room)) {
+          if (daysUntil(c.value) === reminderDays) leaseClaimKeys.push(`${sheetId}:leaseExpiring:${c.kind}:${room.id}:${c.value}`);
+        }
+      }
+      const claimedLease = await claimKeys(leaseClaimKeys);
+      for (const room of occupied) {
+        const checks = leaseChecksFor(room);
         for (const c of checks) {
           const days = daysUntil(c.value);
           if (days !== reminderDays) continue; // เตือนแค่วันที่ตรงเป๊ะเท่านั้น กันแจ้งซ้ำทุกวัน
           const key = `${sheetId}:leaseExpiring:${c.kind}:${room.id}:${c.value}`;
-          if (wasNotifiedToday(key)) continue;
+          if (!claimedLease.has(key)) continue;
           notifyAdmin('leaseExpiring', `📄 ${c.label}ห้อง ${room.id} (${room.tenant}) จะหมดอายุในอีก ${reminderDays} วัน (${c.value})`, leaseExpiringCreds).catch(() => {});
           if (room.lineUserId) {
             pushMessage(room.lineUserId, `📄 แจ้งเตือนครับ ${c.tenantLabel}จะหมดอายุในอีก ${reminderDays} วัน (${c.value}) รบกวนเตรียมต่ออายุ/อัปเดตให้เรียบร้อยนะครับ`, undefined, leaseExpiringCreds.line, 'สัญญา/บัตรใกล้หมดอายุ').catch(() => {});
